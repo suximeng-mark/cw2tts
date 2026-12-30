@@ -91,7 +91,17 @@ class WinRTEngine(TTSEngine):
         from winrt.windows.storage.streams import DataReader
 
         synthesizer = self._ensure_synthesizer()
-        stream = await synthesizer.synthesize_text_to_stream_async(text)
+        stream = None
+        if abs(self._rate - 1.0) > 0.005:
+            # 语速通过 SSML prosody 控制；失败则退回纯文本（按 1.0 语速）
+            try:
+                ssml = self._build_ssml(text, synthesizer)
+                stream = await synthesizer.synthesize_ssml_to_stream_async(ssml)
+            except Exception as e:
+                logger.warning("[TTS.WinRT] SSML 语速合成失败，回退纯文本: {}", e)
+                stream = None
+        if stream is None:
+            stream = await synthesizer.synthesize_text_to_stream_async(text)
         reader = DataReader(stream.get_input_stream_at(0))
         await reader.load_async(stream.size)
         buf = reader.read_buffer(stream.size)
@@ -102,6 +112,24 @@ class WinRTEngine(TTSEngine):
             "[TTS.WinRT] 合成完成: {} ({} bytes)",
             out_path,
             out_path.stat().st_size if out_path.exists() else 0,
+        )
+
+    def _build_ssml(self, text: str, synthesizer) -> str:
+        from xml.sax.saxutils import escape
+
+        lang = "zh-CN"
+        try:
+            voice = synthesizer.voice
+            if voice is not None and getattr(voice, "language", ""):
+                lang = str(voice.language)
+        except Exception:
+            pass
+        time_percent = int(round(self._rate * 100))
+        return (
+            '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+            f'xml:lang="{lang}">'
+            f'<prosody rate="{time_percent}%">{escape(text)}</prosody>'
+            "</speak>"
         )
 
     def cleanup(self) -> None:

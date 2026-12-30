@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from loguru import logger
 
@@ -19,6 +19,10 @@ class EdgeTTSEngine(TTSEngine):
 
     name = "edge"
     DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
+    # 语音列表按网络结果缓存，避免每次刷新都请求，也避免卸载时长时间等待
+    _VOICE_CACHE_TTL = 3600.0
+    _voice_cache: Optional[List[Tuple[str, str, str]]] = None
+    _voice_cache_at: float = 0.0
 
     def __init__(self, voice: str = "zh-CN-XiaoxiaoNeural") -> None:
         self._voice = voice or self.DEFAULT_VOICE
@@ -39,16 +43,31 @@ class EdgeTTSEngine(TTSEngine):
 
     @staticmethod
     def list_voices() -> List[Tuple[str, str, str]]:
+        import time
+
+        now = time.monotonic()
+        cached = EdgeTTSEngine._voice_cache
+        if cached and now - EdgeTTSEngine._voice_cache_at < EdgeTTSEngine._VOICE_CACHE_TTL:
+            return list(cached)
         try:
             import edge_tts
 
-            voices = asyncio.run(edge_tts.list_voices())
-            return [
+            async def _fetch():
+                return await asyncio.wait_for(edge_tts.list_voices(), timeout=10)
+
+            voices = asyncio.run(_fetch())
+            result = [
                 (v["ShortName"], f"{v['ShortName']} ({v.get('Locale', '')})", v.get("Locale", ""))
                 for v in voices
             ]
+            if result:
+                EdgeTTSEngine._voice_cache = result
+                EdgeTTSEngine._voice_cache_at = now
+            return result
         except Exception as e:
             logger.warning("[TTS.Edge] list_voices 失败: {}", e)
+            if cached:
+                return list(cached)
             return [("zh-CN-XiaoxiaoNeural", "zh-CN-XiaoxiaoNeural (zh-CN)", "zh-CN")]
 
     def set_voice(self, voice_id: str) -> None:
@@ -63,9 +82,12 @@ class EdgeTTSEngine(TTSEngine):
         asyncio.run(self._synthesize_async(text, out_path))
 
     async def _synthesize_async(self, text: str, out_path: Path) -> None:
+        # edge-tts 用 ±N% 表示相对语速
+        pct = round((self._rate - 1.0) * 100)
         communicate = self._edge_tts.Communicate(
             text=text,
             voice=self._voice,
+            rate=f"{pct:+d}%",
             connect_timeout=8,
             receive_timeout=20,
         )

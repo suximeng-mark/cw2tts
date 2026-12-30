@@ -95,26 +95,37 @@ class TTSPluginConfig(ConfigBaseModel):
     :param muted_scope: 科目匹配范围 related / current / next
     """
 
-    enabled: bool = True
-    engine: str = "auto"
-    voice: str = ""
-    volume: float = 1.0
-    rate: float = 1.0
-    templates: Dict[str, str] = Field(default_factory=dict)
-    # 用 Any 而不是 bool：脏配置里可能出现 None / "off" / 2，
-    # 交给 __init__ 统一收敛，避免 pydantic 校验直接抛异常导致插件加载失败。
+    # 以下字段统一用 Any 收下原始值，再在 __init__ 里收敛：
+    # 手改配置/旧版本迁移可能出现 null、字符串数字、"off" 等脏值，
+    # 走 pydantic 严格校验会直接抛异常导致插件加载失败。
+    enabled: Any = True
+    engine: Any = "auto"
+    voice: Any = ""
+    volume: Any = 1.0
+    rate: Any = 1.0
+    templates: Any = Field(default_factory=dict)
     announce_types: Dict[str, Any] = Field(default_factory=dict)
     announce_silent: Any = False
-    # 配置由主程序全量反序列化，脏值同样先收下再归一化。
     muted_subjects: Any = Field(default_factory=list)
     muted_scope: Any = "related"
 
     def __init__(self, **data):
         # 与官方模板及广场参考插件一致的写法（均在 Class Widgets 2 内实机运行过）
         super().__init__(**data)
+        self.enabled = coerce_bool(self.enabled, True)
+        self.engine = str(self.engine or "auto").strip().lower() or "auto"
+        self.voice = str(self.voice or "").strip()
+        try:
+            self.volume = max(0.0, min(1.0, float(self.volume)))
+        except (TypeError, ValueError):
+            self.volume = 1.0
         # 防御：历史配置可能缺字段或类型异常，确保拿到真实 dict
         if not isinstance(self.templates, dict):
             self.templates = {}
+        self.templates = {
+            str(key): ("" if value is None else str(value))
+            for key, value in self.templates.items()
+        }
         for key, default_text in DEFAULT_TEMPLATES.items():
             if key not in self.templates:
                 self.templates[key] = default_text

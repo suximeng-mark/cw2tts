@@ -59,6 +59,10 @@ def write_wav_mono16(path: Path, pcm: bytes, sample_rate: int) -> None:
 # 官方语音仓库（rhasspy/piper-voices, v1.0.0 为稳定分支）
 VOICE_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 
+# 跨实例下载互斥：ModelDownloadThread 与 Speaker 各自持有 PiperEngine，
+# 不加锁时可能同时写同名 .part 文件导致模型损坏。
+_MODEL_DOWNLOAD_LOCK = threading.Lock()
+
 # 内置的常用音色：(voice_id, 模型相对路径, 显示名, 语言, 说明)
 BUILTIN_VOICES = [
     (
@@ -99,6 +103,7 @@ class PiperEngine(TTSEngine):
         self._load_lock = threading.Lock()
         # 语速倍率：1.0 为正常。映射到模型的 length_scale（越大越慢）。
         self._rate = 1.0
+        self._pinyin_warned = False
         logger.debug("[TTS.Piper] 初始化, voice={}", self._voice_id)
 
     BUILTIN_DEFAULT = "zh_CN-huayan-medium"
@@ -166,6 +171,20 @@ class PiperEngine(TTSEngine):
             logger.debug("[TTS.Piper] is_available=False, 未安装 onnxruntime")
             return False
 
+    @classmethod
+    def is_ready(cls, voice: str = "") -> bool:
+        """auto 模式可直接选用：依赖齐全 + 目标模型已下载 + 有 espeak 保证音质。
+
+        未下载模型时若被 auto 选中，会在合成线程里首次下载上百 MB 卡住播报；
+        无 espeak 时只能走 pinyin 降级回退，音质明显下降，交给其它引擎更合适。
+        """
+        if not cls.is_available():
+            return False
+        if not cls.is_model_downloaded(voice or cls.BUILTIN_DEFAULT):
+            return False
+
+        return cls._find_espeak() is not None
+
     @staticmethod
     def _find_espeak() -> Optional[str]:
         exe = os.environ.get("ESPEAK_PATH")
@@ -204,8 +223,16 @@ class PiperEngine(TTSEngine):
 
     # ---------------------------------------------------------------- 下载
 
-    def ensure_model(self, progress: Optional[Callable[[str, int], None]] = None) -> Path:
-        """确保模型已下载，返回 .onnx 路径。"""
+    def ensure_model(
+        self,
+        progress: Optional[Callable[[str, int], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> Path:
+        """确保模型已下载，返回 .onnx 路径。
+
+        :param progress: 进度回调 (文件名, 百分比)
+        :param should_cancel: 返回 True 时中止下载（卸载/切换音色时取消）
+        """
         entry = self._voice_files(self._voice_id)
         if not entry:
             raise ValueError(f"未知音色: {self._voice_id}")
@@ -218,34 +245,50 @@ class PiperEngine(TTSEngine):
 
         import urllib.request
 
-        for suffix, dest in ((".onnx.json", json_path), (".onnx", onnx_path)):
-            url = f"{VOICE_BASE_URL}/{rel}{suffix}"
-            logger.info("[TTS.Piper] 下载模型文件: {}", url)
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "CW2TTS/1.0"})
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    done = 0
-                    with open(tmp, "wb") as f:
-                        while True:
-                            chunk = resp.read(65536)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            done += len(chunk)
-                            if progress:
-                                progress(url.rsplit("/", 1)[-1], int(done * 100 / total) if total else 0)
-            except Exception as e:
-                tmp.unlink(missing_ok=True)
-                hint = ""
-                if is_permission_error(e):
-                    hint = (
-                        f"（目录不可写：{d}；请检查杀软/受控文件夹访问，"
-                        "或确认 CW2 与首次下载时是同一用户运行）"
-                    )
-                raise RuntimeError(f"模型下载失败: {url} — {e}{hint}") from e
-            tmp.replace(dest)
+        with _MODEL_DOWNLOAD_LOCK:
+            # 等锁期间可能已被另一线程下载完成，再检查一次
+            if onnx_path.exists() and json_path.exists():
+                return onnx_path
+            for suffix, dest in ((".onnx.json", json_path), (".onnx", onnx_path)):
+                url = f"{VOICE_BASE_URL}/{rel}{suffix}"
+                logger.info("[TTS.Piper] 下载模型文件: {}", url)
+                # 每次下载用独立临时名，避免残留 .part 被复用
+                tmp = dest.with_suffix(f"{dest.suffix}.{uuid.uuid4().hex}.part")
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "CW2TTS/1.0"})
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        total = int(resp.headers.get("Content-Length") or 0)
+                        done = 0
+                        with open(tmp, "wb") as f:
+                            while True:
+                                if should_cancel is not None and should_cancel():
+                                    raise RuntimeError("模型下载已取消")
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                done += len(chunk)
+                                if progress:
+                                    progress(
+                                        url.rsplit("/", 1)[-1],
+                                        int(done * 100 / total) if total else 0,
+                                    )
+                    if total and done != total:
+                        raise RuntimeError(
+                            f"下载不完整: 期望 {total} 字节，实际 {done} 字节"
+                        )
+                    if done <= 0:
+                        raise RuntimeError("下载内容为空")
+                except Exception as e:
+                    tmp.unlink(missing_ok=True)
+                    hint = ""
+                    if is_permission_error(e):
+                        hint = (
+                            f"（目录不可写：{d}；请检查杀软/受控文件夹访问，"
+                            "或确认 CW2 与首次下载时是同一用户运行）"
+                        )
+                    raise RuntimeError(f"模型下载失败: {url} — {e}{hint}") from e
+                tmp.replace(dest)
         logger.info("[TTS.Piper] 模型就绪: {}", onnx_path)
         return onnx_path
 
@@ -356,19 +399,22 @@ class PiperEngine(TTSEngine):
             Path(src).unlink(missing_ok=True)
 
     def _phonemize_pinyin(self, text: str) -> str:
-        """espeak 不可用时的回退：直接用拼音引擎生成 IPA。
+        """espeak 不可用时的降级回退：用拼音引擎生成近似音素。
 
         piper-tts 的 [zh] 额外依赖（g2pW + transformers）过于沉重，
-        这里改用轻量的 pypinyin + 手动映射；若无该依赖则退回原文本。
+        这里改用轻量的 pypinyin；音素表是 IPA，拼音不是等价物，音质会明显下降。
+        去掉声调数字（TONE3 的 `ni3` 之类不是模型词表符号，会被整段映射成 unk）。
         """
         try:
             from pypinyin import Style, pinyin
         except ImportError:
-            logger.warning("[TTS.Piper] espeak 与 pypinyin 均不可用，音质将明显下降")
-            return text
+            raise RuntimeError("未找到 espeak-ng，且未安装 pypinyin，无法生成音素")
 
-        toks = []
-        for py in pinyin(text, style=Style.TONE3, errors="ignore"):
+        if not self._pinyin_warned:
+            self._pinyin_warned = True
+            logger.warning("[TTS.Piper] 未找到 espeak-ng，降级使用 pypinyin 音素化，音质将明显下降")
+        toks: List[str] = []
+        for py in pinyin(text, style=Style.NORMAL, errors="ignore"):
             for item in py:
                 toks.append(item)
         return " ".join(toks)

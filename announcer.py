@@ -106,7 +106,9 @@ def build_announce_text(
                 next_teacher=next_teacher,
                 next_location=next_location,
             )
-            result = result.strip("。，, .").strip()
+            result = result.strip()
+            # 只裁掉尾部多余标点，保留开头的正常内容
+            result = result.rstrip("。，, .").strip()
         except (AttributeError, IndexError, KeyError, ValueError) as e:
             logger.warning("[TTS.Announcer] 模板格式化失败: {}, 回退", e)
             result = f"{title}。{message}" if message else title

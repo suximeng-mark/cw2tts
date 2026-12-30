@@ -14,12 +14,19 @@ class TTSEngine(ABC):
     """TTS 后端统一接口。"""
 
     name: str = "base"
+    # 语速倍率：1.0 正常，由 set_rate 统一维护（需要支持的引擎自行读取）
+    _rate: float = 1.0
 
     @staticmethod
     @abstractmethod
     def is_available() -> bool:
         """检测当前环境是否支持此后端。"""
         ...
+
+    @classmethod
+    def is_ready(cls, voice: str = "") -> bool:
+        """是否可直接用于 auto 选择（依赖齐全且所需资源就绪）。"""
+        return cls.is_available()
 
     @abstractmethod
     def synthesize(self, text: str, out_path: Path) -> None:
@@ -37,6 +44,16 @@ class TTSEngine(ABC):
 
     def set_voice(self, voice_id: str) -> None:
         """切换当前使用的语音。"""
+
+    def set_rate(self, rate: float) -> None:
+        """设置语速倍率（0.5 ~ 2.0，1.0 为正常）。不支持的引擎保持默认。"""
+        try:
+            self._rate = max(0.5, min(2.0, float(rate)))
+        except (TypeError, ValueError):
+            self._rate = 1.0
+
+    def get_rate(self) -> float:
+        return float(self._rate)
 
     def get_current_voice(self) -> str:
         """获取当前使用的语音标识符。"""

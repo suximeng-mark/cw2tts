@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from typing import Optional
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -44,14 +46,21 @@ from tconfig import (
 
 PLAZA_VERSIONS_API = "https://plaza.cw.rinlit.cn/api/plugins/versions"
 PLAZA_PLUGIN_URL = "https://plaza.cw.rinlit.cn/plugins/{pid}"
+# auto 模式故障转移冷却：失败引擎在此时长后重新参与尝试（如 Edge 网络恢复）
+FAILED_ENGINE_TTL = 180.0
 
 
 def version_key(text: str) -> tuple[int, ...]:
-    """把 1.2.3 转成可比较的元组；非数字段按 0 处理。"""
-    parts: list[int] = []
-    for chunk in str(text or "").strip().lstrip("vV").split("."):
-        digits = "".join(ch for ch in chunk if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
+    """把 1.2.3 转成可比较的元组。
+
+    只取开头的数字段，`1.2.0-rc1` / `1.2.0+build5` 都按 `(1, 2)` 处理，
+    避免预发布后缀被当成更“新”的版本；末尾的 0 段忽略。
+    """
+    raw = str(text or "").strip().lstrip("vV")
+    match = re.match(r"\d+(?:\.\d+)*", raw)
+    if not match:
+        return (0,)
+    parts = [int(chunk) for chunk in match.group(0).split(".") if chunk]
     while parts and parts[-1] == 0:
         parts.pop()
     return tuple(parts) or (0,)
@@ -79,6 +88,8 @@ class VoiceListThread(QThread):
             logger.debug("[TTS] 语音列表刷新完成, {} 条", len(voices))
         except Exception as e:
             logger.warning("[TTS] 语音列表刷新失败: {}", e)
+        if self.isInterruptionRequested():
+            return
         self.loaded.emit(self._generation, voices)
 
 
@@ -97,9 +108,18 @@ class ModelDownloadThread(QThread):
             from engines.piper import PiperEngine
 
             engine = PiperEngine(voice=self._voice_id)
-            engine.ensure_model(progress=lambda name, pct: self.progress.emit(name, pct))
+            engine.ensure_model(
+                progress=lambda name, pct: self.progress.emit(name, pct),
+                should_cancel=self.isInterruptionRequested,
+            )
+            if self.isInterruptionRequested():
+                logger.info("[TTS] 模型下载已取消")
+                return
             self.finished_ok.emit(True, "模型已就绪")
         except Exception as e:
+            if self.isInterruptionRequested():
+                logger.info("[TTS] 模型下载已取消: {}", e)
+                return
             logger.warning("[TTS] 模型下载失败: {}", e)
             self.finished_ok.emit(False, str(e))
 
@@ -170,6 +190,7 @@ class Plugin(CW2Plugin):
         self._voices_loading = False
         self._voice_load_generation = 0
         self._failed_engines: set[str] = set()
+        self._failed_at: float = 0.0
         self._voice_thread: Optional[VoiceListThread] = None
         self._model_thread: Optional[ModelDownloadThread] = None
         self._update_thread: Optional[UpdateCheckThread] = None
@@ -210,7 +231,8 @@ class Plugin(CW2Plugin):
             logger.debug("[TTS] 断开信号时异常 (可忽略): {}", e)
 
         if self._speaker is not None:
-            self._speaker.shutdown()
+            if self._speaker.shutdown():
+                self._speaker.deleteLater()
             self._speaker = None
 
         if self._voice_thread is not None:
@@ -221,8 +243,8 @@ class Plugin(CW2Plugin):
 
         if self._model_thread is not None:
             self._model_thread.requestInterruption()
-            if not self._model_thread.wait(5000):
-                logger.warning("[TTS] 模型下载线程未能在 5 秒内退出")
+            if not self._model_thread.wait(10000):
+                logger.warning("[TTS] 模型下载线程未能在 10 秒内退出")
             self._model_thread = None
 
         if self._update_thread is not None:
@@ -251,6 +273,7 @@ class Plugin(CW2Plugin):
         self._config.engine = engine_name
         self._config.voice = ""
         self._failed_engines.clear()
+        self._failed_at = 0.0
         self._save_config()
 
         self._init_speaker()
@@ -349,14 +372,8 @@ class Plugin(CW2Plugin):
         rate = max(0.5, min(2.0, float(rate)))
         self._config.rate = rate
         self._save_config()
-        # Piper 支持 length_scale 调速；其余引擎暂按 1.0 处理
-        if self._speaker and self._speaker.engine_name == "piper":
-            engine = getattr(self._speaker, "engine", None)
-            if engine is not None and hasattr(engine, "set_rate"):
-                try:
-                    engine.set_rate(rate)
-                except Exception as e:
-                    logger.debug("[TTS] 设置 Piper 语速失败: {}", e)
+        if self._speaker:
+            self._speaker.set_rate(rate)
         self.configChanged.emit()
 
     @Slot(result=list)
@@ -461,7 +478,11 @@ class Plugin(CW2Plugin):
 
     @Slot()
     def _on_model_thread_finished(self) -> None:
-        self._model_thread = None
+        thread = self.sender()
+        if thread is self._model_thread:
+            self._model_thread = None
+        if thread is not None:
+            thread.deleteLater()
 
     # ---- 播报范围 ----------------------------------------------------------
 
@@ -653,12 +674,15 @@ class Plugin(CW2Plugin):
 
     def _init_speaker(self) -> None:
         if self._speaker is not None:
-            self._speaker.shutdown()
+            if self._speaker.shutdown():
+                self._speaker.deleteLater()
             self._speaker = None
 
-        engine = create_engine(self._config.engine, self._config.voice)
+        engine = create_engine(
+            self._config.engine, self._config.voice, rate=self._config.rate
+        )
         if engine is not None:
-            self._speaker = Speaker(engine, volume=self._config.volume)
+            self._speaker = Speaker(engine, volume=self._config.volume, parent=self)
             self._speaker.synthesisFailed.connect(self._on_synthesis_failed)
             logger.debug("[TTS] Speaker 初始化完成, engine={}", engine.name)
         else:
@@ -671,7 +695,10 @@ class Plugin(CW2Plugin):
             return
 
         self._failed_engines.add(engine_name)
-        replacement = create_engine("auto", excluded=self._failed_engines)
+        self._failed_at = time.monotonic()
+        replacement = create_engine(
+            "auto", excluded=self._failed_engines, rate=self._config.rate
+        )
         if replacement is None:
             logger.error("[TTS] 所有 TTS 引擎均不可用，放弃本次朗读")
             return
@@ -715,6 +742,14 @@ class Plugin(CW2Plugin):
         if not self._config.enabled:
             logger.debug("[TTS] 总开关已关闭, 跳过朗读")
             return
+        # 故障转移冷却到期：清空排除名单，让恢复可用（如网络恢复）的引擎再次参与
+        if (
+            self._config.engine == "auto"
+            and self._failed_engines
+            and time.monotonic() - self._failed_at > FAILED_ENGINE_TTL
+        ):
+            logger.info("[TTS] 重置故障转移名单: {}", sorted(self._failed_engines))
+            self._failed_engines.clear()
         activity = resolve_activity_key(str(payload.get("provider_id") or ""))
         if activity and not self._config.announce_types.get(activity, True):
             logger.debug("[TTS] 场景 {} 已关闭播报, 跳过", activity)

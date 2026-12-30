@@ -64,10 +64,9 @@ def get_audio_dir(exclude: Optional[Path] = None) -> Path:
         return _SELECTED_DIR
 
 
-def invalidate_audio_dir(failed: Optional[Path] = None) -> None:
-    """权限写入失败后清除缓存；failed 会被后续探测跳过。"""
+def invalidate_audio_dir() -> None:
+    """权限写入失败后清除缓存；后续 get_audio_dir(exclude=...) 会重新探测。"""
     global _SELECTED_DIR
-    del failed  # 排除由 get_audio_dir(exclude=...) 显式传入，这里只清缓存
     with _LOCK:
         _SELECTED_DIR = None
 

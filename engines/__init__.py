@@ -27,23 +27,33 @@ def create_engine(
     preference: str = "auto",
     voice: str = "",
     excluded: Collection[str] = (),
+    rate: float = 1.0,
 ) -> Optional[TTSEngine]:
     """根据偏好创建 TTS 引擎实例。
 
     :param preference: "auto" 按优先级自动选择，或指定引擎名称
     :param voice: 语音标识符，空字符串使用默认
     :param excluded: 已失败需跳过的引擎名称集合（故障转移用）
+    :param rate: 语速倍率（0.5~2.0）
     :return: TTSEngine 实例，全部不可用时返回 None
     """
-    logger.debug("[TTS.Engine] create_engine: preference={}, voice={}", preference, voice)
+    logger.debug(
+        "[TTS.Engine] create_engine: preference={}, voice={}, rate={}",
+        preference, voice, rate,
+    )
     excluded_names = set(excluded)
 
     def _instantiate(cls: Type[TTSEngine]) -> Optional[TTSEngine]:
         try:
-            return cls(voice=voice) if voice else cls()
+            inst = cls(voice=voice) if voice else cls()
         except Exception as e:
             logger.error("[TTS.Engine] 引擎 {} 实例化失败: {}", cls.name, e)
             return None
+        try:
+            inst.set_rate(rate)
+        except Exception as e:
+            logger.debug("[TTS.Engine] 引擎 {} 设置语速失败: {}", cls.name, e)
+        return inst
 
     if preference != "auto":
         for cls in ENGINE_REGISTRY:
@@ -64,7 +74,7 @@ def create_engine(
         if cls.name in excluded_names:
             logger.debug("[TTS.Engine] auto: 跳过已失败引擎 {}", cls.name)
             continue
-        if cls.is_available():
+        if cls.is_ready(voice):
             logger.info("[TTS.Engine] auto 选定引擎: {}", cls.name)
             inst = _instantiate(cls)
             if inst is not None:

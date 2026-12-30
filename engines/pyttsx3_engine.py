@@ -18,20 +18,36 @@ class Pyttsx3Engine(TTSEngine):
     """使用 pyttsx3 将文本合成为 wav 文件。"""
 
     name = "pyttsx3"
+    # SAPI5 默认语速约 200 词/分钟，倍率基于此基准换算
+    BASE_RATE = 200
 
     def __init__(self, voice: str = "") -> None:
         logger.debug("[TTS.pyttsx3] 初始化（引擎将在合成线程中创建）")
         self._engine = None
         self._voice_id = voice
+        self._rate = 1.0
 
     def _ensure_engine(self):
         if self._engine is None:
             import pyttsx3
 
             self._engine = pyttsx3.init()
+            self._apply_rate()
             if self._voice_id:
                 self._apply_voice(self._voice_id)
         return self._engine
+
+    def _apply_rate(self) -> None:
+        if self._engine is None:
+            return
+        try:
+            self._engine.setProperty("rate", int(self.BASE_RATE * self._rate))
+        except Exception as e:
+            logger.warning("[TTS.pyttsx3] 设置语速失败: {}", e)
+
+    def set_rate(self, rate: float) -> None:
+        super().set_rate(rate)
+        self._apply_rate()
 
     def _apply_voice(self, voice_id: str) -> None:
         self._voice_id = voice_id

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -26,10 +27,15 @@ class SynthesisThread(QThread):
     cleanupRequested = Signal(str)
     synthesisFailed = Signal(str, str, str)
 
+    # 待合成通知上限：超出时丢弃最早一条，避免通知密集时延迟无限累积
+    MAX_PENDING_SPEECH = 3
+
     def __init__(self, engine: TTSEngine, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._engine = engine
         self._requests: "queue.Queue[object]" = queue.Queue()
+        self._queue_lock = threading.Lock()
+        self._pending_speech = 0
 
     @property
     def engine_name(self) -> str:
@@ -40,17 +46,46 @@ class SynthesisThread(QThread):
         return self._engine
 
     def enqueue_speech(self, text: str) -> None:
-        self._requests.put(text)
+        with self._queue_lock:
+            if self._pending_speech >= self.MAX_PENDING_SPEECH:
+                if not self._drop_oldest_speech_locked():
+                    self._pending_speech += 1
+            else:
+                self._pending_speech += 1
+            self._requests.put(text)
+
+    def _drop_oldest_speech_locked(self) -> bool:
+        """移除队列中最早的一条待合成文本（保留控制类指令）。"""
+        items: list[object] = []
+        dropped = False
+        while True:
+            try:
+                item = self._requests.get_nowait()
+            except queue.Empty:
+                break
+            if not dropped and isinstance(item, str):
+                dropped = True
+                logger.debug("[TTS.Speaker] 待合成队列已满，丢弃过期通知: {!r}", item[:30])
+                continue
+            items.append(item)
+        for item in items:
+            self._requests.put(item)
+        return dropped
 
     def enqueue_voice(self, voice_id: str) -> None:
         self._requests.put(("voice", voice_id))
+
+    def enqueue_rate(self, rate: float) -> None:
+        self._requests.put(("rate", rate))
 
     def enqueue_engine(self, engine: TTSEngine, retry_text: str) -> None:
         self._requests.put(("engine", engine, retry_text))
 
     def stop(self) -> None:
         self.requestInterruption()
-        self._clear_requests()
+        with self._queue_lock:
+            self._clear_requests()
+            self._pending_speech = 0
         self._requests.put(None)
 
     def _clear_requests(self) -> None:
@@ -69,6 +104,11 @@ class SynthesisThread(QThread):
                 if isinstance(request, tuple):
                     if request[0] == "voice":
                         self._engine.set_voice(str(request[1]))
+                    elif request[0] == "rate":
+                        try:
+                            self._engine.set_rate(float(request[1]))
+                        except Exception as e:
+                            logger.debug("[TTS.Speaker] 设置语速失败: {}", e)
                     elif request[0] == "engine":
                         _, new_engine, retry_text = request
                         old_engine = self._engine
@@ -81,6 +121,8 @@ class SynthesisThread(QThread):
                             self._synthesize(str(retry_text))
                     continue
                 if isinstance(request, str):
+                    with self._queue_lock:
+                        self._pending_speech = max(0, self._pending_speech - 1)
                     self._synthesize(request)
         finally:
             try:
@@ -111,7 +153,7 @@ class SynthesisThread(QThread):
                     except Exception:
                         pass
                     tmp_path = None
-                    invalidate_audio_dir(failed_dir)
+                    invalidate_audio_dir()
             else:
                 raise RuntimeError(
                     f"所有音频目录均不可写（最后尝试 {get_audio_dir()}），无法合成语音"
@@ -139,8 +181,10 @@ class Speaker(QObject):
 
     synthesisFailed = Signal(str, str, str)
 
-    def __init__(self, engine: TTSEngine, volume: float = 1.0) -> None:
-        super().__init__()
+    def __init__(
+        self, engine: TTSEngine, volume: float = 1.0, parent: Optional[QObject] = None
+    ) -> None:
+        super().__init__(parent)
         self._engine = engine
         self._volume = max(0.0, min(1.0, volume))
         self._stopped = False
@@ -193,6 +237,20 @@ class Speaker(QObject):
     def _on_play_error(self, error, message: str) -> None:
         """音频设备被独占/文件被锁时给出可定位的日志，不误报为 TTS 权限问题。"""
         logger.warning("[TTS.Speaker] 播放失败: error={}, message={}", error, message)
+        # 播放出错时不一定进入 StoppedState，需主动清理当前音频，避免临时文件残留
+        pending = self._pending_cleanup
+        if pending is None:
+            return
+        generation, tmp = pending
+        self._pending_cleanup = None
+        if generation != self._play_generation:
+            return
+        if self._player is not None:
+            try:
+                self._player.setSource(QUrl())
+            except Exception:
+                pass
+        self._safe_unlink(tmp)
 
     def _safe_unlink(self, path: Path, retries: int = 8) -> None:
         try:
@@ -238,13 +296,19 @@ class Speaker(QObject):
     def set_voice(self, voice_id: str) -> None:
         self._worker.enqueue_voice(voice_id)
 
+    def set_rate(self, rate: float) -> None:
+        if self._stopped:
+            return
+        self._worker.enqueue_rate(rate)
+
     def replace_engine(self, engine: TTSEngine, retry_text: str = "") -> None:
         if self._stopped:
             engine.cleanup()
             return
         self._worker.enqueue_engine(engine, retry_text)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
+        """停止合成与播放并释放资源；返回工作线程是否已安全退出。"""
         logger.debug("[TTS.Speaker] shutdown 开始")
         self._stopped = True
         self._worker.stop()
@@ -258,8 +322,18 @@ class Speaker(QObject):
                     self._safe_unlink(pending[1])
             except Exception as e:
                 logger.warning("[TTS.Speaker] 停止播放异常: {}", e)
-        if not self._worker.wait(30000):
+        worker_stopped = self._worker.wait(30000)
+        if not worker_stopped:
             logger.warning("[TTS.Speaker] 合成线程未能在 30 秒内退出")
+        elif self._worker.isFinished():
+            self._worker.deleteLater()
+        if self._player is not None:
+            self._player.deleteLater()
+            self._player = None
+        if self._audio_output is not None:
+            self._audio_output.deleteLater()
+            self._audio_output = None
+        return worker_stopped
 
     @Slot(str)
     def _play_file(self, audio_path_str: str) -> None:
@@ -268,13 +342,8 @@ class Speaker(QObject):
             self._safe_unlink(audio_path)
             return
 
-        # 主动清理上一条遗留；不能只靠 StoppedState，异步信号会误清新 source
-        pending = self._pending_cleanup
-        if pending is not None:
-            self._pending_cleanup = None
-            self._safe_unlink(pending[1])
-
         self._play_generation += 1
+        # 先停掉旧播放：Windows 上正在播放的文件被占用，必须先停再删
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._suppress_next_stop = True
             try:
@@ -283,8 +352,13 @@ class Speaker(QObject):
                 self._suppress_next_stop = False
                 logger.warning("[TTS.Speaker] 停止上一段播放失败: {}", e)
 
+        old = self._pending_cleanup
         self._pending_cleanup = (self._play_generation, audio_path)
         if self._audio_output is not None:
             self._audio_output.setVolume(self._volume)
         self._player.setSource(QUrl.fromLocalFile(str(audio_path)))
         self._player.play()
+
+        # 新 source 已接管播放器后再清理上一条遗留
+        if old is not None:
+            self._safe_unlink(old[1])

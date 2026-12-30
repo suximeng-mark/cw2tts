@@ -88,6 +88,9 @@ DEFAULT_IGNORE_PATTERNS = {
     "*.cwplugin", "*.zip",
     "dist", "build", "*.egg-info",
     "cwplugin.local.json",
+    # 开发与 CI 文件不进发布包
+    ".github", ".pytest_cache", "tests", "tools", "docs",
+    "build_pack.py", "verify.py",
     # 本插件打包流程的临时产物
     "_preflight_libs", "_preflight.log", "_pack.log", "_pack2.log", "*.log",
     "_build_pack.log",
@@ -196,7 +199,8 @@ def install_dependencies(deps: list[str], lib_dir: Path) -> None:
 
 def verify_package(output_path: Path) -> None:
     step("校验包内依赖...")
-    names = set(zipfile.ZipFile(output_path).namelist())
+    with zipfile.ZipFile(output_path) as zf:
+        names = set(zf.namelist())
     missing = [k for k, v in REQUIRED_IN_PACKAGE.items()
                if not any(n.startswith(v) for n in names)]
     if missing:
