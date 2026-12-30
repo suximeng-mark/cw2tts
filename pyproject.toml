@@ -1,6 +1,6 @@
 [project]
 name = "com-su-tts"
-version = "1.2.0"
+version = "1.2.1"
 description = "监听课表通知自动播报，可指定科目跳过；内置 Piper 离线朗读"
 authors = [
     { name = "suximeng-mark" },
